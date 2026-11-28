@@ -1,0 +1,102 @@
+:root {
+  --bg: #16130f; --card: #221d17; --line: #3a3128; --text: #f4ede4; --muted: #a8998a;
+  --fire: #ff7a1a; --fire2: #ffb648; --ok: #4fc37a; --bad: #ff5d5d;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+body {
+  font: 16px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  padding: calc(env(safe-area-inset-top) + 12px) 16px calc(env(safe-area-inset-bottom) + 84px);
+}
+main { max-width: 640px; margin: 0 auto; }
+h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
+h3 { font-size: 1rem; margin: 0 0 .5rem; }
+p { margin: .4rem 0; }
+.muted { color: var(--muted); }
+.small { font-size: .88rem; }
+.center { text-align: center; }
+.error { color: var(--bad); }
+
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; margin: 12px 0; overflow-wrap: anywhere; }
+.card.highlight { border-color: var(--fire); }
+
+.streak { display: flex; align-items: center; gap: 14px; padding: 8px 4px; }
+.streak .flame { font-size: 44px; filter: grayscale(1) opacity(.55); transition: .3s; }
+.streak.lit .flame { filter: none; text-shadow: 0 0 18px var(--fire); }
+.streak .big { font-size: 1.9rem; font-weight: 800; line-height: 1.1; }
+.streak .best { margin-left: auto; text-align: center; color: var(--muted); font-size: .8rem; }
+.streak .best b { color: var(--text); font-size: 1.2rem; }
+
+.cal { display: grid; grid-template-columns: repeat(14, 1fr); gap: 4px; margin: 4px 0 8px; }
+.cell { aspect-ratio: 1; border-radius: 4px; background: #2b251e; }
+.cell.solved { background: var(--fire); }
+.cell.failed, .cell.missed { background: #5a2a2a; }
+.cell.pending.today, .cell.empty.today { outline: 2px solid var(--fire2); outline-offset: -2px; }
+
+.meta { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.pill { background: #3a2a17; color: var(--fire2); border-radius: 999px; padding: 2px 10px; font-size: .8rem; font-weight: 700; }
+.statement { font-size: 1.05rem; }
+.statement.small { font-size: .92rem; }
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
+
+.attempt { border-radius: 14px; padding: 12px 14px; margin: 10px 0; border: 1px solid var(--line); background: var(--card); }
+.attempt.bad { border-left: 4px solid var(--bad); }
+.attempt.ok { border-left: 4px solid var(--ok); }
+.atag { font-weight: 700; font-size: .85rem; margin-bottom: 6px; }
+.attempt.bad .atag { color: var(--bad); }
+.attempt.ok .atag { color: var(--ok); }
+.ans { color: var(--muted); font-size: .9rem; margin-bottom: 6px; max-height: 8em; overflow: auto; }
+.fb { font-size: .95rem; }
+.sol { font-size: .95rem; }
+
+.strikes { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+.strikes span:not(.muted) { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: #2b251e; color: #4a4036; font-weight: 800; }
+.strikes span.used { background: var(--bad); color: #fff; }
+
+label { display: block; font-size: .85rem; color: var(--muted); margin: 10px 0 6px; }
+textarea, input[type=password], input[type=text], select {
+  width: 100%; background: #15110d; color: var(--text); border: 1px solid var(--line); border-radius: 12px;
+  padding: 12px; font: inherit; font-size: 16px;
+}
+textarea:focus, input:focus, select:focus { outline: 2px solid var(--fire); border-color: transparent; }
+.preview { display: none; background: #15110d; border-radius: 12px; padding: 10px; margin-top: 8px; font-size: .92rem; border: 1px dashed var(--line); }
+
+button, .filebtn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  background: #2f281f; color: var(--text); border: 1px solid var(--line); border-radius: 12px;
+  padding: 12px 16px; font: inherit; font-weight: 600; margin: 8px 0 0; cursor: pointer; min-height: 44px;
+}
+.filebtn { margin: 4px 0; color: var(--text); font-size: .95rem; }
+.filebtn.wide, button.primary { width: 100%; }
+button.primary { background: linear-gradient(135deg, var(--fire), #ff5a1f); border: 0; color: #fff; }
+button:disabled { opacity: .6; }
+button.link { background: none; border: 0; color: var(--muted); padding: 0; min-height: 0; margin: 0 0 0 auto; font-size: .8rem; font-weight: 500; text-decoration: underline; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.row button { flex: 1; }
+details { margin: 8px 0; color: var(--muted); }
+
+.queue { padding-left: 1.2rem; margin: 0; }
+.queue li { margin: 0 0 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.pick { display: flex; gap: 12px; align-items: flex-start; color: var(--text); padding: 10px 0; border-bottom: 1px solid var(--line); margin: 0; }
+.pick input { width: 22px; height: 22px; margin-top: 2px; accent-color: var(--fire); flex: none; }
+ul { padding-left: 1.2rem; }
+
+nav {
+  position: fixed; bottom: 0; left: 0; right: 0; display: flex; justify-content: space-around;
+  background: rgba(22,19,15,.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  border-top: 1px solid var(--line); padding: 6px 8px calc(env(safe-area-inset-bottom) + 6px);
+}
+nav button { flex: 1; flex-direction: column; gap: 2px; background: none; border: 0; margin: 0; font-size: 1.3rem; color: var(--muted); filter: grayscale(1); }
+nav button span { font-size: .7rem; font-weight: 600; }
+nav button.active { color: var(--text); filter: none; }
+
+.spinner { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--fire); border-radius: 50%; animation: spin .8s linear infinite; margin: 8px auto; }
+.spinner.sm { width: 16px; height: 16px; border-width: 2px; margin: 0; border-color: rgba(255,255,255,.4); border-top-color: #fff; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.confetti {
+  position: fixed; inset: 0; display: grid; place-items: center; font-size: 5rem; font-weight: 900; pointer-events: none;
+  animation: pop 1.8s ease-out forwards; text-shadow: 0 0 40px var(--fire);
+}
+@keyframes pop { 0% { transform: scale(.3); opacity: 0 } 20% { transform: scale(1.1); opacity: 1 } 70% { opacity: 1 } 100% { transform: scale(1.4); opacity: 0 } }
