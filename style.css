@@ -108,3 +108,12 @@ h2.section .muted { font-weight: 500; margin-left: 6px; }
 .pill.lvl-hard { background: #4a2a12; color: var(--fire); }
 .pill.lvl-medium { background: #1f3346; color: #8cc8ff; }
 .pill.lvl-easy { background: #2b2b2b; color: var(--muted); }
+.folder { display: flex; width: 100%; text-align: left; gap: 12px; align-items: center; justify-content: flex-start; background: var(--card); border-radius: 16px; padding: 14px 16px; margin: 10px 0 0; }
+.folder .ficon { font-size: 1.6rem; }
+.folder .fbody { display: flex; flex-direction: column; flex: 1; gap: 2px; }
+.folder > .muted { text-align: right; font-weight: 500; }
+.back { background: none; border: 0; color: var(--fire2); padding: 4px 0; min-height: 0; margin: 0; }
+.todaysub { margin: 14px 4px 0; color: var(--muted); }
+.todaysub b { color: var(--text); }
+input[type=text] { min-width: 0; flex: 1; }
+details.card summary { cursor: pointer; }

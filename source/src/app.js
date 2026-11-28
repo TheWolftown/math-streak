@@ -1,47 +1,24 @@
 import renderMathInElement from "katex/contrib/auto-render";
 import { extractExercises, gradeAttempt, revealSolution, generateExercises, testKey } from "./ai.js";
+import * as gist from "./sync.js";
 
-// ---------------- storage ----------------
+// =============== storage ===============
+// Synced data (same on every device):
+//  subjects: [{ id, name, updatedAt }]
+//  bank:     [{ id, subjectId, label, topic, statement, source: "user"|"ai", level: "starred"|"extra"|"ref", usedOn }]
+//  days:     { "YYYY-MM-DD": { subjectId, status: "pending"|"solved"|"failed"|"frozen", usedFreeze?, star: Slot, extra: Slot|null } }
+//            Slot = { exId, attempts: [], status: "pending"|"solved"|"failed", solution }
+//  deleted:  [ids of removed subjects/exercises]   checkedThrough, freezeBase, freezeBaseDate
+// Device-only (never synced): API key, model, GitHub token.
 const KEY = "mathstreak.v1";
+const DEVICE = "mathstreak.device";
 const MAX_STRIKES = 3;
 const MAX_FREEZES = 2;
 const MODELS = {
-  "claude-opus-5-5": "Claude Opus 5.5 (best for proofs, about $6–12/month)",
-  "claude-sonnet-5-5": "Claude Sonnet 5.5 (cheaper, about $3–6/month)",
+  "claude-opus-5-5": "Claude Opus 5.5 (best for proofs)",
+  "claude-sonnet-5-5": "Claude Sonnet 5.5 (about half the cost)",
 };
 
-// Data shape (version 2):
-//  bank: [{ id, label, topic, statement, source: "user"|"ai", level: "medium"|"hard", usedOn }]
-//  days: { "YYYY-MM-DD": { status: "pending"|"solved"|"failed"|"frozen", med: { exId, attempts, status, solution } } }
-//  hard: { exId, attempts, status, solution, finishedOn } | null   (bonus exercise, carries over until finished)
-//  freezes: number, checkedThrough: "YYYY-MM-DD"
-function migrate(s) {
-  if (s.version === 2) return s;
-  for (const e of s.bank) e.level ??= "hard"; // v1 only kept starred exercises
-  for (const [d, r] of Object.entries(s.days)) {
-    if (!("med" in r)) {
-      s.days[d] = { status: r.status, med: { exId: r.exId, attempts: r.attempts || [], status: r.status, solution: r.solution || "" } };
-    }
-  }
-  s.hard ??= null;
-  s.freezes ??= 0;
-  s.version = 2;
-  return s;
-}
-function load() {
-  try {
-    const s = JSON.parse(localStorage.getItem(KEY));
-    if (s && s.bank && s.days) return migrate(s);
-  } catch {}
-  return { version: 2, settings: { apiKey: "", model: "claude-opus-5-5" }, bank: [], days: {}, hard: null, freezes: 0 };
-}
-let state = load();
-function save() {
-  localStorage.setItem(KEY, JSON.stringify(state));
-}
-navigator.storage?.persist?.();
-
-// ---------------- dates, streak & freezes ----------------
 const pad = (n) => String(n).padStart(2, "0");
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const today = () => ymd(new Date());
@@ -49,9 +26,155 @@ function addDays(key, n) {
   const [y, m, d] = key.split("-").map(Number);
   return ymd(new Date(y, m - 1, d + n));
 }
-const KEEPS = (st) => st === "solved" || st === "frozen";
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
-// Solved days in the unbroken run ending at day d (frozen days bridge but don't count).
+function emptyState() {
+  return { version: 3, subjects: [], bank: [], days: {}, deleted: [], freezeBase: 0, freezeBaseDate: null, checkedThrough: null };
+}
+
+// Older versions of the app → version 3.
+function migrate(s) {
+  if (!s || !s.bank || !s.days) return emptyState();
+  if (s.version === 3) return s;
+  const device = loadDevice();
+  if (s.settings) {
+    device.apiKey ||= s.settings.apiKey || "";
+    device.model ||= s.settings.model;
+    saveDevice(device);
+  }
+  const out = emptyState();
+  let imported = null;
+  if (s.bank.length) {
+    imported = { id: uid(), name: "My exercises", updatedAt: Date.now() };
+    out.subjects.push(imported);
+  }
+  out.bank = s.bank.map((e) => ({
+    ...e,
+    subjectId: imported.id,
+    level: e.level === "medium" ? "ref" : "starred", // v1 = only starred; v2 medium → reference
+    usedOn: e.level === "medium" ? null : e.usedOn,
+  }));
+  for (const [d, r] of Object.entries(s.days)) {
+    const star = r.med ?? { exId: r.exId, attempts: r.attempts || [], status: r.status, solution: r.solution || "" };
+    out.days[d] = { subjectId: imported?.id, status: r.status, usedFreeze: r.usedFreeze, star, extra: null };
+    const ex = s.bank.find((e) => e.id === star.exId);
+    if (ex) out.bank.find((e) => e.id === ex.id).usedOn = d;
+  }
+  out.checkedThrough = s.checkedThrough || null;
+  // Keep freezes earned so far. Today is re-counted by the ledger, so add back a freeze already spent today.
+  out.freezeBase = (s.freezes || 0) + (s.days[today()]?.status === "frozen" ? 1 : 0);
+  out.freezeBaseDate = addDays(today(), -1);
+  return out;
+}
+
+function loadDevice() {
+  try { return { model: "claude-opus-5-5", ...JSON.parse(localStorage.getItem(DEVICE)) }; } catch { return { model: "claude-opus-5-5" }; }
+}
+function saveDevice(d) { localStorage.setItem(DEVICE, JSON.stringify(d)); }
+
+let device = loadDevice();
+let state;
+try { state = migrate(JSON.parse(localStorage.getItem(KEY))); } catch { state = emptyState(); }
+device = loadDevice();
+localStorage.setItem(KEY, JSON.stringify(state));
+
+function save() {
+  localStorage.setItem(KEY, JSON.stringify(state));
+  schedulePush();
+}
+navigator.storage?.persist?.();
+
+// =============== merging two copies (phone + laptop) ===============
+function moreProgress(x, y) {
+  if (!x) return y;
+  if (!y) return x;
+  const ax = x.attempts?.length || 0, ay = y.attempts?.length || 0;
+  if (ay !== ax) return ay > ax ? y : x;
+  if (x.status !== "pending" && y.status === "pending") return x;
+  if (y.status !== "pending" && x.status === "pending") return y;
+  return (y.solution && !x.solution) ? y : x;
+}
+function mergeDay(d, a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  const aWins = moreProgress(a.star, b.star) === a.star;
+  const base = aWins ? a : b;
+  const star = moreProgress(a.star, b.star);
+  const extra = (a.extra?.exId && b.extra?.exId && a.extra.exId !== b.extra.exId) ? base.extra : moreProgress(a.extra, b.extra);
+  let status;
+  if (a.status === "frozen" || b.status === "frozen") status = "frozen";
+  else if (star?.status === "solved") status = "solved";
+  else if (star?.status === "failed" || a.status === "failed" || b.status === "failed") status = "failed";
+  else status = "pending";
+  return { ...base, star, extra, status, usedFreeze: !!(a.usedFreeze || b.usedFreeze) };
+}
+function merge(a, b) {
+  if (!b) return a;
+  b = migrate(b);
+  const deleted = [...new Set([...(a.deleted || []), ...(b.deleted || [])])];
+  const del = new Set(deleted);
+  const byId = (x, y, pick) => {
+    const m = new Map();
+    for (const e of x) m.set(e.id, e);
+    for (const e of y) m.set(e.id, m.has(e.id) ? pick(m.get(e.id), e) : e);
+    return [...m.values()];
+  };
+  const subjects = byId(a.subjects, b.subjects, (o, n) => ((n.updatedAt || 0) > (o.updatedAt || 0) ? n : o)).filter((s) => !del.has(s.id));
+  const bank = byId(a.bank, b.bank, (o, n) => (o.usedOn ? o : n.usedOn ? n : o)).filter((e) => !del.has(e.id) || e.usedOn);
+  const days = {};
+  for (const d of new Set([...Object.keys(a.days), ...Object.keys(b.days)])) days[d] = mergeDay(d, a.days[d], b.days[d]);
+  const maxStr = (x, y) => (!x ? y : !y ? x : x > y ? x : y);
+  const fb = (a.freezeBaseDate || "") >= (b.freezeBaseDate || "") ? a : b;
+  return {
+    ...a, version: 3, subjects, bank, days, deleted,
+    checkedThrough: maxStr(a.checkedThrough, b.checkedThrough),
+    freezeBase: fb.freezeBase || 0, freezeBaseDate: fb.freezeBaseDate || null,
+  };
+}
+
+// =============== sync ===============
+let syncing = null;
+let pushTimer = null;
+let syncMsg = "";
+function schedulePush() {
+  if (!device.ghToken) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(() => syncNow().catch(() => {}), 1500);
+}
+async function syncNow() {
+  if (!device.ghToken || !device.gistId) return false;
+  if (syncing) return syncing;
+  syncing = (async () => {
+    try {
+      const remote = await gist.readRemote(device.ghToken, device.gistId);
+      const merged = merge(state, remote);
+      const mergedText = JSON.stringify(merged);
+      const changedLocal = mergedText !== JSON.stringify(state);
+      state = merged;
+      localStorage.setItem(KEY, mergedText);
+      if (!remote || mergedText !== JSON.stringify(remote)) {
+        await gist.writeRemote(device.ghToken, device.gistId, mergedText);
+      }
+      device.lastSync = Date.now();
+      saveDevice(device);
+      syncMsg = "";
+      return changedLocal;
+    } catch (e) {
+      syncMsg = e.message || String(e);
+      throw e;
+    } finally {
+      syncing = null;
+    }
+  })();
+  return syncing;
+}
+// Pull with a time limit (so a slow network never blocks the app).
+async function syncSoft(ms = 8000) {
+  try { return await Promise.race([syncNow(), new Promise((r) => setTimeout(() => r(false), ms))]); } catch { return false; }
+}
+
+// =============== streak & freezes ===============
+const KEEPS = (st) => st === "solved" || st === "frozen";
 function streakEndingAt(d) {
   let n = 0;
   while (KEEPS(state.days[d]?.status)) {
@@ -78,42 +201,53 @@ function bestStreak() {
   }
   return best;
 }
+// Freezes are worked out from history (so two devices can never disagree).
+// Within a day the freeze is used first, then any freeze earned that day is added.
+function freezeLedger(until, skipUseOn) {
+  let f = state.freezeBase || 0;
+  const earned = new Set();
+  for (const d of Object.keys(state.days).sort()) {
+    if (state.freezeBaseDate && d <= state.freezeBaseDate) continue;
+    if (until && d > until) break;
+    const r = state.days[d];
+    if (r.status === "frozen" && d !== skipUseOn) f--;
+    if (r.extra?.status === "solved" && f < MAX_FREEZES) { f++; earned.add(d); }
+    f = Math.max(0, f);
+  }
+  return { count: f, earned };
+}
+const freezesLeft = () => freezeLedger().count;
 
-// Spend freezes on missed/failed days that would otherwise break a running streak.
 function applyFreezes() {
   const keys = Object.keys(state.days).sort();
   if (!keys.length) return;
   const t = today();
   const y = addDays(t, -1);
+  let changed = false;
   const tryFreeze = (d) => {
-    if (state.freezes > 0 && streakEndingAt(addDays(d, -1)) > 0) {
-      state.freezes--;
-      state.days[d] = { ...(state.days[d] || { med: null }), status: "frozen", usedFreeze: true };
+    if (freezeLedger(d, d).count > 0 && streakEndingAt(addDays(d, -1)) > 0) {
+      state.days[d] = { ...(state.days[d] || { star: null, extra: null }), status: "frozen", usedFreeze: true };
+      changed = true;
       return true;
     }
     return false;
   };
-  // Past days are settled once and never revisited.
   for (let d = state.checkedThrough ? addDays(state.checkedThrough, 1) : keys[0]; d <= y; d = addDays(d, 1)) {
     if (!KEEPS(state.days[d]?.status) && !tryFreeze(d) && state.days[d]?.status === "pending") {
       state.days[d].status = "failed";
+      changed = true;
     }
   }
-  if (!state.checkedThrough || state.checkedThrough < y) state.checkedThrough = y;
-  // Today: only a failed daily exercise can use a freeze (and it can still be saved later today).
+  if (!state.checkedThrough || state.checkedThrough < y) { state.checkedThrough = y; changed = true; }
   if (state.days[t]?.status === "failed") tryFreeze(t);
-  save();
+  if (changed) save();
 }
 
-// ---------------- helpers ----------------
+// =============== helpers ===============
 const $ = (sel, el = document) => el.querySelector(sel);
-const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-
 function mathHTML(text) {
-  return esc(text)
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/\n/g, "<br>");
+  return esc(text).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\n/g, "<br>");
 }
 function typeset(el) {
   renderMathInElement(el, {
@@ -127,14 +261,13 @@ function typeset(el) {
   });
 }
 function errMsg(e) {
-  if (e?.status === 401) return "Your API key was rejected. Check it in Settings.";
+  if (e?.status === 401 && !/GitHub/.test(e?.message)) return "Your API key was rejected. Check it in Settings.";
   if (e?.status === 429) return "Too many requests right now. Wait a minute and try again.";
   if (e?.status === 529 || e?.status >= 500) return "Claude is busy. Try again in a moment.";
   if (e?.status === 400 && /credit/i.test(e?.message)) return "Your Anthropic account is out of credit. Add some under Billing in the Console.";
   if (!navigator.onLine) return "You're offline. Connect to the internet to use the AI.";
   return e?.message || String(e);
 }
-
 function imageToBase64(file, maxSide = 1600) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
@@ -163,65 +296,114 @@ function fileToBase64(file) {
 async function readFiles(fileList) {
   const out = [];
   for (const f of fileList) {
-    if (f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")) {
-      out.push({ kind: "pdf", data: await fileToBase64(f) });
-    } else {
-      out.push(await imageToBase64(f));
-    }
+    if (f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")) out.push({ kind: "pdf", data: await fileToBase64(f) });
+    else out.push(await imageToBase64(f));
   }
   return out;
 }
-
-const settings = () => ({ apiKey: state.settings.apiKey, model: state.settings.model });
-const unused = (level) => state.bank.filter((e) => !e.usedOn && (!level || e.level === level));
-const exById = (id) => state.bank.find((e) => e.id === id);
-
-// ---------------- generation ----------------
-const generating = {};
-function ensureStock(level, min = 2, count = 5) {
-  if (unused(level).length >= min || !state.settings.apiKey || state.bank.length === 0) return Promise.resolve();
-  if (generating[level]) return generating[level];
-  const sameLevel = state.bank.filter((e) => e.level === level);
-  const examples = sameLevel.length >= 3 ? sameLevel : state.bank;
-  generating[level] = generateExercises({ ...settings(), examples, count, level })
-    .then((list) => {
-      for (const e of list) {
-        state.bank.push({ id: uid(), label: "AI", topic: e.topic, statement: e.statement, source: "ai", level, usedOn: null });
-      }
-      save();
-    })
-    .finally(() => { generating[level] = null; });
-  return generating[level];
+function timeAgo(ms) {
+  const s = Math.round((Date.now() - ms) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
 }
 
-// Today's daily (medium) exercise.
-async function ensureMedium() {
+const ai = () => ({ apiKey: device.apiKey, model: device.model });
+const exById = (id) => state.bank.find((e) => e.id === id);
+const subById = (id) => state.subjects.find((s) => s.id === id);
+const subExercises = (sid, level) => state.bank.filter((e) => e.subjectId === sid && (!level || e.level === level));
+const unusedOf = (sid, level) => {
+  const list = subExercises(sid, level).filter((e) => !e.usedOn);
+  return [...list.filter((e) => e.source === "user"), ...list.filter((e) => e.source !== "user")];
+};
+
+// =============== generation ===============
+const generating = {};
+function ensureStock(sid, level, min = 1, count = 3) {
+  const sub = subById(sid);
+  if (!sub || unusedOf(sid, level).length >= min || !device.apiKey) return Promise.resolve();
+  const k = sid + level;
+  if (generating[k]) return generating[k];
+  const all = subExercises(sid);
+  generating[k] = generateExercises({
+    ...ai(), subjectName: sub.name, count, level,
+    starred: all.filter((e) => e.level === "starred" && e.source === "user"),
+    reference: all.filter((e) => e.level === "ref"),
+    used: all.filter((e) => e.usedOn || e.source === "ai"),
+  }).then((list) => {
+    for (const e of list) {
+      state.bank.push({ id: uid(), subjectId: sid, label: level === "extra" ? "Extra" : "AI ★", topic: e.topic, statement: e.statement, source: "ai", level, usedOn: null });
+    }
+    save();
+  }).finally(() => { generating[k] = null; });
+  return generating[k];
+}
+
+// =============== choosing today's subject ===============
+// Subjects where you've struggled recently come up more often.
+function subjectWeights() {
+  const t = today();
+  const lastDay = Object.keys(state.days).sort().filter((d) => d < t && state.days[d].subjectId).pop();
+  const yest = lastDay && state.days[lastDay].subjectId; // last subject you actually did
+  const subs = state.subjects.filter((s) => subExercises(s.id).length);
+  return subs.map((s) => {
+    const recent = Object.keys(state.days).sort().filter((d) => d < t && state.days[d].subjectId === s.id).slice(-8).map((d) => state.days[d]);
+    let w;
+    if (!recent.length) w = 2.5;
+    else {
+      const pain = recent.reduce((acc, r) => {
+        const st = r.star;
+        const strikes = st ? st.attempts.filter((a) => !a.correct).length + (st.status === "pending" || (st.status === "failed" && !st.attempts.length) ? 3 : 0) : 3;
+        const extraMiss = r.extra && r.extra.attempts?.length && r.extra.status !== "solved" ? 1 : 0;
+        return acc + Math.min(3, strikes) + extraMiss;
+      }, 0) / recent.length; // 0 (easy) … 4 (hard)
+      w = 1 + pain;
+    }
+    if (s.id === yest && subs.length > 1) w *= 0.25; // avoid repeating yesterday
+    return { s, w };
+  });
+}
+function pickSubject() {
+  const ws = subjectWeights();
+  if (!ws.length) return null;
+  let r = Math.random() * ws.reduce((a, x) => a + x.w, 0);
+  for (const x of ws) { if ((r -= x.w) <= 0) return x.s; }
+  return ws[ws.length - 1].s;
+}
+
+async function ensureToday() {
+  await syncSoft(); // another device may already have picked today's exercises
   const t = today();
   if (state.days[t]) return;
-  if (!unused("medium").length) await ensureStock("medium", 1);
-  const ex = unused("medium")[0];
-  if (!ex) throw new Error("Couldn't find or create an exercise for today.");
+  const sub = pickSubject();
+  if (!sub) throw new Error("Add a subject with some exercises first.");
+  if (!unusedOf(sub.id, "starred").length) await ensureStock(sub.id, "starred", 1, 3);
+  if (state.days[t]) return; // (a sync may have arrived meanwhile)
+  const ex = unusedOf(sub.id, "starred")[0];
+  if (!ex) throw new Error(`Couldn't find or create an exercise for ${sub.name}.`);
   ex.usedOn = t;
-  state.days[t] = { status: "pending", med: { exId: ex.id, attempts: [], status: "pending", solution: "" } };
+  state.days[t] = { subjectId: sub.id, status: "pending", star: { exId: ex.id, attempts: [], status: "pending", solution: "" }, extra: null };
   save();
-  ensureStock("medium").catch(() => {});
+  ensureStock(sub.id, "starred", 1, 3).catch(() => {});
 }
-// The bonus (hard) exercise stays until you finish it (solve it or use 3 strikes).
-const needsNewHard = () => !state.hard || (state.hard.status !== "pending" && state.hard.finishedOn !== today());
-async function ensureHard() {
-  if (!needsNewHard()) return;
-  if (!unused("hard").length) await ensureStock("hard", 1);
-  const ex = unused("hard")[0];
-  if (!ex) throw new Error("Couldn't find or create a bonus exercise.");
+async function ensureExtra() {
+  const day = state.days[today()];
+  if (!day || day.extra) return;
+  if (!unusedOf(day.subjectId, "extra").length) await ensureStock(day.subjectId, "extra", 1, 2);
+  if (day.extra) return;
+  const ex = unusedOf(day.subjectId, "extra")[0];
+  if (!ex) throw new Error("Couldn't create the extra-hard exercise.");
   ex.usedOn = today();
-  state.hard = { exId: ex.id, attempts: [], status: "pending", solution: "", finishedOn: null };
+  day.extra = { exId: ex.id, attempts: [], status: "pending", solution: "" };
   save();
-  ensureStock("hard").catch(() => {});
 }
 
-// ---------------- views ----------------
+// =============== views ===============
 let tab = "today";
+let openSubject = null;
 const view = () => $("#view");
+const busy = () => !!document.querySelector("#view button:disabled");
 
 function render() {
   applyFreezes();
@@ -238,18 +420,17 @@ function streakHeader() {
   if (rec?.status === "frozen") sub = "❄️ A freeze saved your streak today.";
   else if (rec?.status === "solved") sub = "Streak safe for today. Come back tomorrow!";
   else if (rec?.status === "failed") sub = "Streak lost today. A new one starts tomorrow.";
-  else sub = s ? `Solve today's exercise to make it ${s + 1}` : "Solve today's exercise to start a streak";
+  else sub = s ? `Solve today's ★ exercise to make it ${s + 1}` : "Solve today's ★ exercise to start a streak";
   if (state.days[addDays(t, -1)]?.usedFreeze && rec?.status !== "frozen") sub += " ❄️ A freeze covered yesterday.";
   return `
     <div class="streak ${KEEPS(rec?.status) ? "lit" : ""}">
       <div class="flame">🔥</div>
       <div><div class="big">${s} day${s === 1 ? "" : "s"}</div><div class="muted">${esc(sub)}</div></div>
-      <div class="best">❄️<br><b>${state.freezes}</b></div>
+      <div class="best">❄️<br><b>${freezesLeft()}</b></div>
       <div class="best">Best<br><b>${bestStreak()}</b></div>
     </div>
     ${calendar()}`;
 }
-
 function calendar() {
   const t = today();
   const first = Object.keys(state.days).sort()[0];
@@ -264,60 +445,58 @@ function calendar() {
   return `<div class="cal">${cells}</div>`;
 }
 
-let hardTriedOn = null;
+let extraTried = null;
+let todayError = null;
 async function renderToday() {
   const v = view();
-  if (!state.settings.apiKey) {
+  if (!device.apiKey) {
     v.innerHTML = `${streakHeader()}<div class="card"><h2>Welcome!</h2>
-      <p>First, add your Anthropic API key in <b>Settings</b>. It lets the app read your exercise photos and grade your answers.</p>
+      <p>Add your Anthropic API key in <b>Settings</b>. If you already use Math Streak on another device, also connect sync there to bring your streak over.</p>
       <button class="primary" data-go="settings">Open Settings</button></div>`;
     return;
   }
-  if (!state.bank.length && !state.days[today()]) {
+  if (!state.subjects.some((s) => subExercises(s.id).length) && !state.days[today()]) {
     v.innerHTML = `${streakHeader()}<div class="card"><h2>No exercises yet</h2>
-      <p>Upload photos or PDFs of your exercise lists. Medium exercises become your daily ones; starred (*) ones become bonus exercises.</p>
-      <button class="primary" data-go="list">Add exercises</button></div>`;
+      <p>Create a subject and upload photos or PDFs of its exercise lists.</p>
+      <button class="primary" data-go="list">Add subjects</button></div>`;
     return;
   }
   if (!state.days[today()]) {
-    v.innerHTML = `${streakHeader()}<div class="card center"><div class="spinner"></div><p>Preparing today's exercises…</p></div>`;
-    try {
-      await ensureMedium();
-    } catch (e) {
-      v.innerHTML = `${streakHeader()}<div class="card"><p class="error">${esc(errMsg(e))}</p><button class="primary" id="retry">Try again</button></div>`;
-      $("#retry").onclick = render;
+    if (todayError) {
+      v.innerHTML = `${streakHeader()}<div class="card"><p class="error">${esc(todayError)}</p><button class="primary" id="retry">Try again</button></div>`;
+      $("#retry").onclick = () => { todayError = null; render(); };
       return;
     }
+    v.innerHTML = `${streakHeader()}<div class="card center"><div class="spinner"></div><p>Preparing today's exercise…</p><p class="muted small">The first time for a subject, Claude writes new exercises. This can take a minute.</p></div>`;
+    try { await ensureToday(); } catch (e) { todayError = errMsg(e); }
     if (tab === "today") render();
     return;
   }
 
-  let hardBox;
-  if (needsNewHard()) {
-    if (hardTriedOn !== today()) {
-      hardTriedOn = today();
-      hardBox = `<div class="card center"><div class="spinner"></div><p class="muted small">Picking a bonus ★ exercise…</p></div>`;
-      ensureHard().catch((e) => (hardTriedOn = "error:" + errMsg(e))).finally(() => { if (tab === "today" && !busy()) render(); });
-    } else {
-      const msg = hardTriedOn?.startsWith("error:") ? hardTriedOn.slice(6) : "No bonus exercise available yet.";
-      hardBox = `<div class="card"><p class="muted small">${esc(msg)}</p><button id="retryHard">Try again</button></div>`;
-    }
+  const day = state.days[today()];
+  let extraBox;
+  if (day.extra) extraBox = slotHTML("extra");
+  else if (extraTried !== today()) {
+    extraTried = today();
+    extraBox = `<div class="card center"><div class="spinner"></div><p class="muted small">Claude is writing today's extra-hard exercise…</p></div>`;
+    ensureExtra().catch((e) => (extraTried = "error:" + errMsg(e))).finally(() => { if (tab === "today" && !busy()) render(); });
   } else {
-    hardBox = slotHTML("hard");
+    const msg = extraTried?.startsWith("error:") ? extraTried.slice(6) : "Still writing it… come back in a moment.";
+    extraBox = `<div class="card"><p class="muted small">${esc(msg)}</p><button id="retryExtra">Try again</button></div>`;
   }
-
+  const sub = subById(day.subjectId);
   v.innerHTML = `${streakHeader()}
-    <h2 class="section">📘 Daily exercise <span class="muted small">keeps your streak</span></h2>
-    ${slotHTML("med")}
-    <h2 class="section">★ Bonus <span class="muted small">solve it to earn a ❄️ freeze</span></h2>
-    ${hardBox}`;
-  wireSlot("med");
-  if (!needsNewHard()) wireSlot("hard");
-  if ($("#retryHard")) $("#retryHard").onclick = () => { hardTriedOn = null; render(); };
+    <div class="todaysub">📁 Today's subject: <b>${esc(sub?.name || "(deleted subject)")}</b></div>
+    <h2 class="section">★ Starred exercise <span class="muted small">keeps your streak</span></h2>
+    ${slotHTML("star")}
+    <h2 class="section">🔥 Extra hard <span class="muted small">solve it to earn a ❄️ freeze</span></h2>
+    ${extraBox}`;
+  wireSlot("star");
+  if (day.extra) wireSlot("extra");
+  if ($("#retryExtra")) $("#retryExtra").onclick = () => { extraTried = null; render(); };
 }
 
-const slotRec = (kind) => (kind === "med" ? state.days[today()].med : state.hard);
-const busy = () => !!document.querySelector("#view button:disabled");
+const slotRec = (kind) => state.days[today()]?.[kind];
 
 function slotHTML(kind) {
   const rec = slotRec(kind);
@@ -335,10 +514,8 @@ function slotHTML(kind) {
   let bottom;
   if (rec.status === "pending") {
     const left = MAX_STRIKES - strikes;
-    const carried = kind === "hard" && rec.attempts.length && rec.attempts[rec.attempts.length - 1].day !== today();
     bottom = `
       <div class="card">
-        ${carried ? `<p class="muted small">Carried over from an earlier day. Your strikes are kept.</p>` : ""}
         <div class="strikes">${[0, 1, 2].map((i) => `<span class="${i < strikes ? "used" : ""}">✗</span>`).join("")}
           <span class="muted small">${left} ${left === 1 ? "try" : "tries"} left${left === 1 ? " — last chance!" : ""}</span></div>
         <label>Your answer (LaTeX like $x^2$ is fine)</label>
@@ -352,19 +529,18 @@ function slotHTML(kind) {
         <p class="status muted small"></p>
       </div>`;
   } else if (rec.status === "solved") {
-    const earned = kind === "hard" ? `<p class="freeze-note">${rec.gotFreeze ? "❄️ +1 freeze earned!" : `You already hold the maximum of ${MAX_FREEZES} freezes.`}</p>` : "";
-    bottom = `<div class="card">${earned}<h3>Solution</h3><div class="sol">${mathHTML(rec.solution)}</div>
-      ${kind === "hard" ? `<p class="muted small">A new bonus exercise comes tomorrow.</p>` : ""}</div>`;
+    const earned = kind === "extra"
+      ? `<p class="freeze-note">${freezeLedger().earned.has(today()) ? "❄️ +1 freeze earned!" : `You already hold the maximum of ${MAX_FREEZES} freezes.`}</p>` : "";
+    bottom = `<div class="card">${earned}<h3>Solution</h3><div class="sol">${mathHTML(rec.solution)}</div></div>`;
   } else {
     bottom = `<div class="card"><h3>Out of tries</h3>
-      <p class="muted">${kind === "med" ? "You can still learn from it:" : "No penalty, it was a bonus. A new one comes tomorrow."}</p>
+      <p class="muted">${kind === "star" ? "You can still learn from it:" : "No penalty, it was a bonus. A new one comes tomorrow."}</p>
       ${rec.solution ? `<div class="sol">${mathHTML(rec.solution)}</div>`
         : `<button class="reveal">Show the full solution</button><p class="status muted small"></p>`}</div>`;
   }
-
   return `<div id="slot-${kind}">
-    <div class="card exercise ${kind === "hard" ? "hardcard" : ""}">
-      <div class="meta"><span class="pill">${ex.source === "ai" ? "AI-generated" : esc(ex.label || "★")}</span><span class="muted small">${esc(ex.topic)}</span></div>
+    <div class="card exercise ${kind === "extra" ? "hardcard" : ""}">
+      <div class="meta"><span class="pill">${esc(ex.label || "★")}</span><span class="muted small">${esc(ex.topic)}</span></div>
       <div class="statement">${mathHTML(ex.statement)}</div>
     </div>
     ${attemptsHTML}
@@ -388,7 +564,7 @@ function wireSlot(kind) {
     reveal.disabled = true;
     status("Writing the solution…");
     try {
-      rec.solution = await revealSolution({ ...settings(), exercise: ex });
+      rec.solution = await revealSolution({ ...ai(), exercise: ex });
       save();
       render();
     } catch (e) {
@@ -422,30 +598,25 @@ function wireSlot(kind) {
     btn.innerHTML = `<span class="spinner sm"></span> Checking…`;
     status("Claude is checking your work. This can take up to a minute.");
     try {
-      const previous = rec.attempts.filter((a) => !a.correct);
-      const r = await gradeAttempt({ ...settings(), exercise: ex, answerText, images: photos, previous });
       const t = today();
-      rec.attempts.push({ answerText, photos: photos.length, correct: !!r.correct, feedback: r.feedback, at: Date.now(), day: t });
+      const r = await gradeAttempt({ ...ai(), exercise: ex, answerText, images: photos, previous: rec.attempts.filter((a) => !a.correct) });
+      // Another device may have synced in meanwhile; always write into the current record.
       const day = state.days[t];
+      const cur = day?.[kind]?.exId === rec.exId ? day[kind] : rec;
+      if (cur.status !== "pending") { render(); return; }
+      cur.attempts.push({ answerText, photos: photos.length, correct: !!r.correct, feedback: r.feedback, at: Date.now() });
       if (r.correct) {
-        rec.status = "solved";
-        rec.solution = r.solution;
-        if (kind === "med") {
-          if (day && day.status !== "frozen") day.status = "solved";
-        } else {
-          rec.finishedOn = t;
-          rec.gotFreeze = state.freezes < MAX_FREEZES;
-          if (rec.gotFreeze) state.freezes++;
-        }
-      } else if (rec.attempts.filter((a) => !a.correct).length >= MAX_STRIKES) {
-        rec.status = "failed";
-        if (kind === "med") { if (day) day.status = "failed"; }
-        else rec.finishedOn = t;
+        cur.status = "solved";
+        cur.solution = r.solution;
+        if (kind === "star" && day && day.status !== "frozen") day.status = "solved";
+      } else if (cur.attempts.filter((a) => !a.correct).length >= MAX_STRIKES) {
+        cur.status = "failed";
+        if (kind === "star" && day) day.status = "failed";
       }
       localStorage.removeItem(DRAFT + kind);
       save();
       render();
-      if (r.correct) celebrate(kind === "hard" && rec.gotFreeze ? "❄️ +1" : `🔥 ${currentStreak()}`);
+      if (r.correct) celebrate(kind === "extra" && freezeLedger().earned.has(t) ? "❄️ +1" : `🔥 ${currentStreak()}`);
     } catch (e) {
       btn.disabled = false;
       btn.textContent = "Submit answer";
@@ -462,46 +633,96 @@ function celebrate(text) {
   setTimeout(() => el.remove(), 1800);
 }
 
-// ---------------- exercise list ----------------
-let pending = null;
-const LEVEL_NAME = { easy: "Easy", medium: "Medium", hard: "★ Hard" };
-
-function queueHTML(level) {
-  const up = unused(level);
-  return `<ol class="queue">${up.map((e) => `
-    <li><div class="meta"><span class="pill">${e.source === "ai" ? "AI" : esc(e.label || "★")}</span><span class="muted small">${esc(e.topic)}</span>
-      <button class="link" data-del="${e.id}">Remove</button></div>
-      <div class="statement small">${mathHTML(e.statement)}</div></li>`).join("")}</ol>
-    ${up.length ? "" : `<p class="muted small">Nothing queued. New ones are generated automatically when needed.</p>`}`;
+// =============== subjects (folders) ===============
+function subjectStats(sid) {
+  const recs = Object.values(state.days).filter((r) => r.subjectId === sid);
+  return { solved: recs.filter((r) => r.star?.status === "solved").length, failed: recs.filter((r) => r.star?.status === "failed").length };
 }
 
 function renderList() {
+  if (openSubject && subById(openSubject)) return renderSubject(openSubject);
+  openSubject = null;
   const v = view();
-  const has = state.bank.length > 0;
+  const weights = subjectWeights();
+  const total = weights.reduce((a, x) => a + x.w, 0);
   v.innerHTML = `
+    <h2 class="section">📁 Subjects</h2>
+    ${state.subjects.map((s) => {
+      const st = subjectStats(s.id);
+      const nStar = unusedOf(s.id, "starred").length;
+      const nRef = subExercises(s.id, "ref").length;
+      const w = weights.find((x) => x.s.id === s.id);
+      return `<button class="folder" data-open="${s.id}">
+        <span class="ficon">📁</span>
+        <span class="fbody"><b>${esc(s.name)}</b>
+          <span class="muted small">${nStar} ★ waiting · ${nRef} reference${st.solved + st.failed ? ` · ✓${st.solved} ✗${st.failed}` : ""}</span></span>
+        ${w ? `<span class="muted small">${Math.round((100 * w.w) / total)}%<br>chance</span>` : `<span class="muted small">add lists<br>to start</span>`}
+      </button>`;
+    }).join("")}
     <div class="card">
-      <h2>Add exercises</h2>
-      <p class="muted small">Upload photos or PDFs of your exercise lists. Medium exercises become your daily ones; starred (*) ones become bonus exercises. Easy ones are skipped.</p>
+      <label for="newSub">New subject</label>
+      <div class="row"><input type="text" id="newSub" placeholder="e.g. Linear Algebra"><button class="primary" id="addSub" style="flex:0 0 auto">Add</button></div>
+    </div>
+    <p class="muted small">Each day one subject is chosen. Subjects where you've struggled recently come up more often, and never the same one twice in a row.</p>`;
+  v.querySelectorAll("[data-open]").forEach((b) => (b.onclick = () => { openSubject = b.dataset.open; render(); }));
+  const add = () => {
+    const name = $("#newSub").value.trim();
+    if (!name) return;
+    const s = { id: uid(), name, updatedAt: Date.now() };
+    state.subjects.push(s);
+    save();
+    openSubject = s.id;
+    render();
+  };
+  $("#addSub").onclick = add;
+  $("#newSub").onkeydown = (e) => { if (e.key === "Enter") add(); };
+}
+
+let pending = null; // exercises found in an upload, awaiting confirmation
+function renderSubject(sid) {
+  const v = view();
+  const sub = subById(sid);
+  const starred = unusedOf(sid, "starred");
+  const refs = subExercises(sid, "ref");
+  const hasUserStars = subExercises(sid, "starred").some((e) => e.source === "user");
+  const item = (e) => `<li><div class="meta"><span class="pill">${esc(e.label || "★")}</span><span class="muted small">${esc(e.topic)}</span>
+      <button class="link" data-del="${e.id}">Remove</button></div><div class="statement small">${mathHTML(e.statement)}</div></li>`;
+  v.innerHTML = `
+    <button class="back" id="back">‹ Subjects</button>
+    <div class="row"><h2 class="section" style="flex:1">📁 ${esc(sub.name)}</h2>
+      <button class="link" id="rename">Rename</button><button class="link" id="delSub">Delete</button></div>
+    <div class="card">
+      <h3>Add exercise lists</h3>
+      <p class="muted small">Upload photos or PDFs. Starred (*) exercises go to your ★ queue. The others are kept as reference so Claude knows the topics and level${hasUserStars ? "" : " — this subject has no starred ones yet, so Claude will write starred-level exercises from them"}.</p>
       <label class="filebtn wide">📄 Choose photos / PDFs<input type="file" id="files" accept="image/*,application/pdf" multiple hidden></label>
       <div id="fileCount" class="muted small"></div>
       <details><summary class="small">…or paste text instead</summary>
         <textarea id="pasted" rows="5" placeholder="Paste an exercise list"></textarea></details>
-      <button class="primary" id="extract">Find exercises</button>
+      <button class="primary" id="extract">Read exercises</button>
       <p id="status" class="muted small"></p>
     </div>
     <div id="pendingBox"></div>
     <div class="card">
-      <h2>📘 Daily queue <span class="muted small">(${unused("medium").length} waiting)</span></h2>
-      ${queueHTML("medium")}
-      ${has ? `<button data-gen="medium">Generate 5 more</button>` : ""}
+      <h3>★ Waiting <span class="muted small">(${starred.length})</span></h3>
+      ${starred.length ? `<ol class="queue">${starred.map(item).join("")}</ol>` : `<p class="muted small">Empty. Claude writes new starred-level exercises when this subject comes up.</p>`}
+      ${refs.length || starred.length ? `<button id="gen">Have Claude write 3 more</button><p id="genStatus" class="muted small"></p>` : ""}
     </div>
-    <div class="card">
-      <h2>★ Bonus queue <span class="muted small">(${unused("hard").length} waiting)</span></h2>
-      ${queueHTML("hard")}
-      ${has ? `<button data-gen="hard">Generate 5 more</button>` : ""}
-      <p id="genStatus" class="muted small"></p>
-    </div>`;
+    <details class="card"><summary><b>Reference exercises</b> <span class="muted small">(${refs.length}, not assigned)</span></summary>
+      ${refs.length ? `<ol class="queue">${refs.map(item).join("")}</ol>` : `<p class="muted small">None yet.</p>`}</details>`;
 
+  $("#back").onclick = () => { openSubject = null; pending = null; render(); };
+  $("#rename").onclick = () => {
+    const n = prompt("Subject name", sub.name);
+    if (n && n.trim()) { sub.name = n.trim(); sub.updatedAt = Date.now(); save(); render(); }
+  };
+  $("#delSub").onclick = () => {
+    if (!confirm(`Delete "${sub.name}" and all its exercises? Your streak history is kept.`)) return;
+    state.deleted.push(sid, ...subExercises(sid).filter((e) => !e.usedOn).map((e) => e.id));
+    state.subjects = state.subjects.filter((s) => s.id !== sid);
+    state.bank = state.bank.filter((e) => e.subjectId !== sid || e.usedOn);
+    openSubject = null;
+    save(); render();
+  };
   let files = [];
   $("#files").onchange = (e) => {
     files = [...e.target.files];
@@ -510,58 +731,57 @@ function renderList() {
   $("#extract").onclick = async () => {
     const pasted = $("#pasted").value.trim();
     if (!files.length && !pasted) { $("#status").textContent = "Choose a file or paste some text first."; return; }
-    if (!state.settings.apiKey) { $("#status").textContent = "Add your API key in Settings first."; return; }
+    if (!device.apiKey) { $("#status").textContent = "Add your API key in Settings first."; return; }
     const btn = $("#extract");
     btn.disabled = true;
     btn.innerHTML = `<span class="spinner sm"></span> Reading…`;
     $("#status").textContent = "Reading your pages. Big PDFs can take a minute or two.";
     try {
       const data = await readFiles(files);
-      const found = await extractExercises({ ...settings(), files: data, pastedText: pasted });
-      pending = found.map((e) => ({ ...e, keep: e.level !== "easy" }));
+      const found = await extractExercises({ ...ai(), files: data, pastedText: pasted, subjectName: sub.name });
+      pending = { sid, list: found.map((e) => ({ ...e, keep: true })) };
       $("#status").textContent = found.length ? "" : "No exercises found on those pages.";
       renderPending();
     } catch (e) {
       $("#status").textContent = errMsg(e);
     }
     btn.disabled = false;
-    btn.textContent = "Find exercises";
+    btn.textContent = "Read exercises";
   };
   v.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => {
     if (!confirm("Remove this exercise?")) return;
+    state.deleted.push(b.dataset.del);
     state.bank = state.bank.filter((e) => e.id !== b.dataset.del);
     save(); render();
   }));
-  v.querySelectorAll("[data-gen]").forEach((b) => (b.onclick = async () => {
-    v.querySelectorAll("[data-gen]").forEach((x) => (x.disabled = true));
-    $("#genStatus").textContent = "Writing new exercises…";
-    try { await ensureStock(b.dataset.gen, Infinity, 5); render(); }
-    catch (e) { $("#genStatus").textContent = errMsg(e); v.querySelectorAll("[data-gen]").forEach((x) => (x.disabled = false)); }
-  }));
+  if ($("#gen")) $("#gen").onclick = async () => {
+    $("#gen").disabled = true;
+    $("#genStatus").textContent = "Claude is writing new exercises…";
+    try { await ensureStock(sid, "starred", Infinity, 3); render(); }
+    catch (e) { $("#genStatus").textContent = errMsg(e); $("#gen").disabled = false; }
+  };
   renderPending();
 }
 
 function renderPending() {
   const box = $("#pendingBox");
   if (!box) return;
-  if (!pending?.length) { box.innerHTML = ""; return; }
-  const n = (l) => pending.filter((e) => e.level === l).length;
+  if (!pending?.list.length || pending.sid !== openSubject) { box.innerHTML = ""; return; }
+  const list = pending.list;
+  const nStar = list.filter((e) => e.starred).length;
   box.innerHTML = `<div class="card highlight">
-    <h2>Found ${pending.length} exercise${pending.length > 1 ? "s" : ""}</h2>
-    <p class="muted small">${n("medium")} medium · ${n("hard")} starred · ${n("easy")} easy (unticked). Check them, then add. Ticked easy ones count as daily exercises.</p>
-    ${pending.map((e, i) => `
+    <h3>Found ${list.length} exercise${list.length > 1 ? "s" : ""}</h3>
+    <p class="muted small">${nStar} starred (go to your ★ queue) · ${list.length - nStar} reference. Untick any that were read wrong.</p>
+    ${list.map((e, i) => `
       <label class="pick"><input type="checkbox" data-i="${i}" ${e.keep ? "checked" : ""}>
-        <div><div class="meta"><span class="pill lvl-${e.level}">${LEVEL_NAME[e.level] || e.level}</span><span class="pill">${esc(e.label)}</span><span class="muted small">${esc(e.topic)}</span></div>
+        <div><div class="meta"><span class="pill ${e.starred ? "lvl-hard" : "lvl-easy"}">${e.starred ? "★" : "Ref"}</span><span class="pill">${esc(e.label)}</span><span class="muted small">${esc(e.topic)}</span></div>
         <div class="statement small">${mathHTML(e.statement)}</div></div></label>`).join("")}
-    <div class="row"><button class="primary" id="addPending">Add to my lists</button><button id="cancelPending">Discard</button></div></div>`;
-  box.querySelectorAll("[data-i]").forEach((c) => (c.onchange = () => (pending[c.dataset.i].keep = c.checked)));
+    <div class="row"><button class="primary" id="addPending">Add</button><button id="cancelPending">Discard</button></div></div>`;
+  box.querySelectorAll("[data-i]").forEach((c) => (c.onchange = () => (list[c.dataset.i].keep = c.checked)));
   $("#addPending").onclick = () => {
-    for (const e of pending.filter((p) => p.keep)) {
-      state.bank.push({ id: uid(), label: e.label, topic: e.topic, statement: e.statement, source: "user", level: e.level === "hard" ? "hard" : "medium", usedOn: null });
+    for (const e of list.filter((p) => p.keep)) {
+      state.bank.push({ id: uid(), subjectId: pending.sid, label: e.label, topic: e.topic, statement: e.statement, source: "user", level: e.starred ? "starred" : "ref", usedOn: null });
     }
-    // Your own exercises go ahead of AI-generated ones still waiting.
-    const waiting = unused();
-    state.bank = [...state.bank.filter((e) => e.usedOn), ...waiting.filter((e) => e.source === "user"), ...waiting.filter((e) => e.source === "ai")];
     pending = null;
     save(); render();
   };
@@ -569,60 +789,98 @@ function renderPending() {
   typeset(box);
 }
 
-// ---------------- settings ----------------
+// =============== settings ===============
 function renderSettings() {
   const v = view();
+  const connected = device.ghToken && device.gistId;
   v.innerHTML = `
     <div class="card">
       <h2>Anthropic API key</h2>
-      <p class="muted small">Get one at console.anthropic.com → API Keys, and add a few dollars of credit under Billing. The key is stored only on this phone.</p>
-      <input type="password" id="key" placeholder="sk-ant-…" value="${esc(state.settings.apiKey)}" autocomplete="off">
+      <p class="muted small">Get one at console.anthropic.com → API Keys, and add credit under Billing. Stored only on this device (paste it on each device).</p>
+      <input type="password" id="key" placeholder="sk-ant-…" value="${esc(device.apiKey || "")}" autocomplete="off">
       <label for="model">AI model</label>
-      <select id="model">${Object.entries(MODELS).map(([id, name]) => `<option value="${id}" ${state.settings.model === id ? "selected" : ""}>${name}</option>`).join("")}</select>
+      <select id="model">${Object.entries(MODELS).map(([id, name]) => `<option value="${id}" ${device.model === id ? "selected" : ""}>${name}</option>`).join("")}</select>
       <div class="row"><button class="primary" id="saveKey">Save</button><button id="testKey">Test key</button></div>
       <p id="status" class="muted small"></p>
     </div>
     <div class="card">
+      <h2>🔄 Sync phone ⇄ laptop</h2>
+      ${connected
+        ? `<p class="small">✅ Connected. ${device.lastSync ? `Last synced ${timeAgo(device.lastSync)}.` : ""}</p>
+           ${syncMsg ? `<p class="error small">${esc(syncMsg)}</p>` : ""}
+           <div class="row"><button id="syncNow">Sync now</button><button id="disconnect">Disconnect</button></div>`
+        : `<p class="muted small">Your streak is saved in a private file on your GitHub account, so every device sees the same thing.
+           Make a token at <b>github.com/settings/tokens</b> → <i>Generate new token (classic)</i> → tick only <b>gist</b> → No expiration. Paste the same token on each device.</p>
+           <input type="password" id="ghToken" placeholder="ghp_…" autocomplete="off">
+           <button class="primary" id="connect">Connect</button>`}
+      <p id="syncStatus" class="muted small"></p>
+    </div>
+    <div class="card">
       <h2>Backup</h2>
-      <p class="muted small">Your streak and exercises live on this phone only. Save a backup now and then (e.g. to Files or iCloud Drive).</p>
+      <p class="muted small">An extra copy you keep yourself, e.g. in Files or iCloud Drive.</p>
       <div class="row"><button id="export">Save backup</button>
       <label class="filebtn">Restore backup<input type="file" id="import" accept="application/json,.json" hidden></label></div>
     </div>
     <div class="card">
       <h2>Rules</h2>
       <ul class="small">
-        <li><b>Daily exercise</b> (medium, from your lists): solve it within 3 tries to keep your streak. A 3rd strike or a day without solving it breaks the streak.</li>
-        <li><b>Bonus ★</b> (a starred one from your lists): optional, 3 tries. Solve it to earn a ❄️ freeze (you can hold up to ${MAX_FREEZES}). Failing it costs nothing; an unfinished one carries over to the next day.</li>
-        <li><b>Freezes</b> are used automatically: a missed or failed day uses one and your streak survives (that day doesn't add to it).</li>
+        <li>Each day one subject is picked (more often the ones you struggle with) and you get two exercises from it.</li>
+        <li><b>★ Starred</b> (from your lists, or written by Claude at that level): solve it within 3 tries to keep your streak. A 3rd strike or a day without solving it breaks the streak.</li>
+        <li><b>🔥 Extra hard</b> (written by Claude, harder than starred): optional, 3 tries. Solve it to earn a ❄️ freeze (max ${MAX_FREEZES}). Failing it costs nothing.</li>
+        <li><b>Freezes</b> are used automatically on a missed or failed day, so your streak survives (that day doesn't add to it).</li>
         <li>Wrong answers get a hint, never the answer. The full solution appears once you solve it.</li>
-        <li>When your lists run out, Claude writes new exercises at the same level.</li>
       </ul>
     </div>
-    <p class="muted small center">Math Streak · data stored locally</p>`;
+    <p class="muted small center">Math Streak</p>`;
+
   const readForm = () => {
-    state.settings.apiKey = $("#key").value.trim();
-    state.settings.model = $("#model").value;
-    save();
+    device.apiKey = $("#key").value.trim();
+    device.model = $("#model").value;
+    saveDevice(device);
   };
   $("#saveKey").onclick = () => { readForm(); $("#status").textContent = "Saved ✓"; };
   $("#testKey").onclick = async () => {
     readForm();
     const st = $("#status");
-    if (!state.settings.apiKey) { st.textContent = "Paste your key first."; return; }
-    if (!state.settings.apiKey.startsWith("sk-ant-")) { st.textContent = "⚠️ That doesn't look like an Anthropic key (they start with sk-ant-). Testing anyway…"; }
-    else st.textContent = "Testing…";
-    const btn = $("#testKey");
-    btn.disabled = true;
+    if (!device.apiKey) { st.textContent = "Paste your key first."; return; }
+    st.textContent = device.apiKey.startsWith("sk-ant-") ? "Testing…" : "⚠️ Anthropic keys start with sk-ant-. Testing anyway…";
+    $("#testKey").disabled = true;
+    try { await testKey(ai()); st.textContent = "✅ Your key works and has credit. You're all set!"; }
+    catch (e) { st.textContent = "❌ " + errMsg(e); }
+    $("#testKey").disabled = false;
+  };
+  if ($("#connect")) $("#connect").onclick = async () => {
+    const token = $("#ghToken").value.trim();
+    const st = $("#syncStatus");
+    if (!token) { st.textContent = "Paste your GitHub token first."; return; }
+    $("#connect").disabled = true;
+    st.textContent = "Connecting…";
     try {
-      await testKey(settings());
-      st.textContent = "✅ Your key works and has credit. You're all set!";
+      const id = await gist.connect(token, JSON.stringify(state));
+      device.ghToken = token;
+      device.gistId = id;
+      saveDevice(device);
+      await syncNow();
+      render();
     } catch (e) {
       st.textContent = "❌ " + errMsg(e);
+      $("#connect").disabled = false;
     }
-    btn.disabled = false;
+  };
+  if ($("#syncNow")) $("#syncNow").onclick = async () => {
+    $("#syncNow").disabled = true;
+    $("#syncStatus").textContent = "Syncing…";
+    try { await syncNow(); } catch {}
+    render();
+  };
+  if ($("#disconnect")) $("#disconnect").onclick = () => {
+    if (!confirm("Stop syncing on this device? Your data stays here and on GitHub.")) return;
+    delete device.ghToken; delete device.gistId; delete device.lastSync;
+    saveDevice(device);
+    render();
   };
   $("#export").onclick = async () => {
-    const blob = new Blob([JSON.stringify({ ...state, settings: { ...state.settings, apiKey: "" } }, null, 1)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(state, null, 1)], { type: "application/json" });
     const file = new File([blob], `math-streak-backup-${today()}.json`, { type: "application/json" });
     if (navigator.canShare?.({ files: [file] })) {
       try { await navigator.share({ files: [file] }); return; } catch {}
@@ -636,26 +894,27 @@ function renderSettings() {
     try {
       const data = JSON.parse(await e.target.files[0].text());
       if (!data.bank || !data.days) throw new Error("That isn't a Math Streak backup.");
-      if (!confirm("Replace everything on this phone with this backup?")) return;
-      state = migrate({ ...data, settings: { ...data.settings, apiKey: state.settings.apiKey } });
+      if (!confirm("Merge this backup into your data?")) return;
+      state = merge(state, data);
       save(); tab = "today"; render();
     } catch (err) { alert(errMsg(err)); }
   };
 }
 
-// ---------------- boot ----------------
+// =============== boot ===============
 document.addEventListener("click", (e) => {
   const t = e.target.closest("[data-tab],[data-go]");
   if (!t) return;
   tab = t.dataset.tab || t.dataset.go;
+  if (t.dataset.tab === "list") openSubject = null;
   render();
 });
-let shownDay = today();
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && today() !== shownDay && !busy()) {
-    shownDay = today();
-    render();
-  }
+// Coming back to the app: pull changes from the other device.
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden) return;
+  const changed = await syncSoft();
+  if ((changed || tab === "today") && !busy() && !document.activeElement?.matches("textarea,input")) render();
 });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 render();
+syncSoft().then((changed) => { if (changed && !busy()) render(); });
