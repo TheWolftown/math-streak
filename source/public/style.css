@@ -100,3 +100,11 @@ nav button.active { color: var(--text); filter: none; }
   animation: pop 1.8s ease-out forwards; text-shadow: 0 0 40px var(--fire);
 }
 @keyframes pop { 0% { transform: scale(.3); opacity: 0 } 20% { transform: scale(1.1); opacity: 1 } 70% { opacity: 1 } 100% { transform: scale(1.4); opacity: 0 } }
+.cell.frozen { background: #4aa8ff; }
+h2.section { margin: 20px 4px 0; font-size: 1.05rem; }
+h2.section .muted { font-weight: 500; margin-left: 6px; }
+.card.hardcard { border-color: #6b4a1f; }
+.freeze-note { color: #8cc8ff; font-weight: 700; }
+.pill.lvl-hard { background: #4a2a12; color: var(--fire); }
+.pill.lvl-medium { background: #1f3346; color: #8cc8ff; }
+.pill.lvl-easy { background: #2b2b2b; color: var(--muted); }

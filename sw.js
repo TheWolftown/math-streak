@@ -1,5 +1,5 @@
 // Offline support: serve the app shell from cache, refresh it in the background.
-const CACHE = "math-streak-v1";
+const CACHE = "math-streak-v2";
 
 self.addEventListener("install", (e) => {
   e.waitUntil(

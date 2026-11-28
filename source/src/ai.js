@@ -12,7 +12,7 @@ function client(apiKey) {
 async function askJSON({ apiKey, model, effort, system, content, schema }) {
   const stream = client(apiKey).beta.messages.stream({
     model,
-    max_tokens: 32000,
+    max_tokens: 64000,
     betas: [FALLBACK_BETA],
     fallbacks: "default",
     thinking: { type: "adaptive" },
@@ -39,8 +39,8 @@ const MATH_STYLE =
   "Write all mathematics in LaTeX: inline as $...$ and display as $$...$$. " +
   "Do not use \\( \\) or \\[ \\]. Plain text otherwise; you may use **bold** and line breaks.";
 
-// ---------- 1. Read starred exercises from photos / PDFs / text ----------
-export async function extractStarred({ apiKey, model, files, pastedText }) {
+// ---------- 1. Read exercises (medium + starred) from photos / PDFs / text ----------
+export async function extractExercises({ apiKey, model, files, pastedText }) {
   const content = [];
   for (const f of files) {
     if (f.kind === "pdf") {
@@ -53,10 +53,13 @@ export async function extractStarred({ apiKey, model, files, pastedText }) {
     type: "text",
     text:
       (pastedText ? `Exercise list (pasted text):\n\n${pastedText}\n\n` : "") +
-      "Extract ONLY the exercises marked as hardest with a star or asterisk (*, ★, ☆, ✱, or similar mark next to the number or title). " +
-      "Skip every unmarked exercise. If a starred exercise depends on shared instructions or data (e.g. 'In exercises 10-15, let f(x)=...'), " +
-      "copy that context into the exercise so it stands alone. If a starred item has sub-parts, keep them together as one exercise. " +
-      "Transcribe faithfully; do not solve anything. If nothing is starred, return an empty list.",
+      "Extract EVERY exercise and give each a level:\n" +
+      "- \"hard\": the exercise is marked with a star or asterisk (*, ★, ☆, ✱ or similar next to its number or title). Only starred exercises are hard.\n" +
+      "- \"medium\": not starred, and needs a real multi-step solution or a short proof.\n" +
+      "- \"easy\": not starred, and is routine or one-step (direct formula, drill, definition check).\n" +
+      "If an exercise depends on shared instructions or data (e.g. 'In exercises 10-15, let f(x)=...'), " +
+      "copy that context into the exercise so it stands alone. If an item has sub-parts, keep them together as one exercise. " +
+      "Transcribe faithfully; do not solve anything.",
   });
   const schema = {
     type: "object",
@@ -68,10 +71,11 @@ export async function extractStarred({ apiKey, model, files, pastedText }) {
         items: {
           type: "object",
           additionalProperties: false,
-          required: ["label", "topic", "statement"],
+          required: ["label", "topic", "level", "statement"],
           properties: {
             label: { type: "string", description: "Number/name as printed, e.g. '3.14*'" },
             topic: { type: "string", description: "Short topic, e.g. 'Integration by parts'" },
+            level: { type: "string", enum: ["easy", "medium", "hard"] },
             statement: { type: "string", description: "Full self-contained statement" },
           },
         },
@@ -83,6 +87,16 @@ export async function extractStarred({ apiKey, model, files, pastedText }) {
     system: "You transcribe math exercises from textbook pages and worksheets with complete accuracy. " + MATH_STYLE,
   });
   return out.exercises;
+}
+
+// ---------- Check that the API key works (tiny request) ----------
+export async function testKey({ apiKey, model }) {
+  await client(apiKey).messages.create({
+    model,
+    max_tokens: 64,
+    output_config: { effort: "low" },
+    messages: [{ role: "user", content: "Reply with OK." }],
+  });
 }
 
 // ---------- 2. Grade an attempt (never reveal the answer unless correct) ----------
@@ -142,9 +156,12 @@ export async function revealSolution({ apiKey, model, exercise }) {
   return out.solution;
 }
 
-// ---------- 4. Generate new hard exercises once the list runs out ----------
-export async function generateExercises({ apiKey, model, examples, count }) {
-  const sample = examples.slice(-40).map((e, i) => `${i + 1}. [${e.topic}] ${e.statement}`).join("\n\n");
+// ---------- 4. Generate new exercises once the list runs out ----------
+export async function generateExercises({ apiKey, model, examples, count, level }) {
+  const sample = examples.slice(-40).map((e, i) => `${i + 1}. [${e.level || "hard"} · ${e.topic}] ${e.statement}`).join("\n\n");
+  const target = level === "hard"
+    ? "HARD exercises at the level of the student's starred (hardest) ones, or slightly harder: they need a real idea, not just a technique"
+    : "MEDIUM exercises: solid multi-step exercises or short proofs on the same topics, solvable in about 15-30 minutes, clearly easier than the starred (hard) ones but not routine drills";
   const schema = {
     type: "object", additionalProperties: false, required: ["exercises"],
     properties: {
@@ -161,12 +178,12 @@ export async function generateExercises({ apiKey, model, examples, count }) {
     apiKey, model, effort: "high", schema,
     content: [{
       type: "text",
-      text: `Here are the student's hardest (starred) exercises and the ones already used:\n\n${sample}\n\n` +
-        `Write ${count} NEW exercises in the same subjects, style and level of difficulty (or slightly harder). ` +
+      text: `Here are exercises from the student's own lists (and ones already used), with their level:\n\n${sample}\n\n` +
+        `Write ${count} NEW ${target}. Stay in the same subjects and style. ` +
         "Mix computations and proofs in roughly the same proportion as the examples. Do not repeat or trivially re-number any example. " +
         "Each must be self-contained, well-posed and have a definite solution. Do not include solutions or hints.",
     }],
-    system: "You write challenging, correct university-style math exercises. " + MATH_STYLE,
+    system: "You write correct, well-posed university-style math exercises at a precise difficulty. " + MATH_STYLE,
   });
   return out.exercises;
 }
