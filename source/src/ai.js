@@ -104,6 +104,7 @@ export async function gradeAttempt({ apiKey, model, exercise, answerText, images
   content.push({
     type: "text",
     text: `EXERCISE:\n${exercise.statement}\n\n` +
+      (exercise.solution ? `REFERENCE SOLUTION (checked; for you only, never reveal it to a student who is wrong):\n${exercise.solution}\n\n` : "") +
       (previous.length
         ? "EARLIER WRONG ATTEMPTS AND THE HINTS ALREADY GIVEN:\n" +
           previous.map((p, i) => `Attempt ${i + 1}: ${p.answerText || "(photo only)"}\nHint given: ${p.feedback}`).join("\n\n") + "\n\n"
@@ -117,28 +118,48 @@ export async function gradeAttempt({ apiKey, model, exercise, answerText, images
   const schema = {
     type: "object",
     additionalProperties: false,
-    required: ["correct", "feedback", "solution"],
+    required: ["correct", "feedback"],
     properties: {
       correct: { type: "boolean" },
       feedback: { type: "string" },
-      solution: { type: "string" },
     },
   };
   const system =
     "You are a strict but kind math tutor grading a daily exercise. The student wants to LEARN, so you must never give away the answer when they are wrong.\n\n" +
-    "First solve the exercise yourself carefully and privately. Then judge the student's attempt.\n\n" +
+    "Use the reference solution to judge the attempt (a different valid method is fine). Then judge the student's attempt.\n\n" +
     "Mark correct=true only if:\n" +
     "- For computational problems: the final answer is correct (equivalent forms are fine) and any shown reasoning has no real error. A lucky right answer from clearly wrong work is incorrect.\n" +
     "- For proofs: the argument is complete and rigorous. Minor notation slips are fine; a gap, unjustified key step, circular reasoning or a proof of a weaker statement is incorrect.\n" +
     "- An empty, off-topic or 'I don't know' attempt is incorrect.\n\n" +
     "If correct=false:\n" +
-    "- feedback: point to WHERE the first real mistake or gap is and nudge toward fixing it, in 1-4 sentences. Do NOT state the final answer, the correct value, the key trick in full, or a corrected version of their work. Make each hint a little more specific than the earlier hints, but still never the answer.\n" +
-    "- solution: empty string \"\".\n\n" +
+    "- feedback: point to WHERE the first real mistake or gap is and nudge toward fixing it, in 1-4 sentences. Do NOT state the final answer, the correct value, the key trick in full, or a corrected version of their work. Make each hint a little more specific than the earlier hints, but still never the answer.\n\n" +
     "If correct=true:\n" +
-    "- feedback: a short note on what they did well, plus any small slip worth knowing.\n" +
-    "- solution: a clear, complete worked solution (it may show a cleaner method).\n\n" +
+    "- feedback: a short note on what they did well, plus any small slip worth knowing.\n\n" +
     "Read handwriting generously; if a photo is unreadable, mark incorrect and say which part you couldn't read.\n" + MATH_STYLE;
   return askJSON({ apiKey, model, effort: "high", content, schema, system });
+}
+
+// ---------- Solve an exercise BEFORE it is shown (and check it is well-posed) ----------
+export async function solveExercise({ apiKey, model, exercise }) {
+  const schema = {
+    type: "object", additionalProperties: false, required: ["wellPosed", "issue", "finalAnswer", "solution"],
+    properties: {
+      wellPosed: { type: "boolean" },
+      issue: { type: "string" },
+      finalAnswer: { type: "string" },
+      solution: { type: "string" },
+    },
+  };
+  return askJSON({
+    apiKey, model, effort: "xhigh", schema,
+    content: [{ type: "text", text: `EXERCISE:\n${exercise.statement}` }],
+    system:
+      "You write model solutions for a student's daily math exercise. Solve the exercise completely and rigorously, then re-check every step.\n" +
+      "- wellPosed=false if the statement is false, ambiguous, missing data, has no definite answer, or you cannot produce a complete correct solution. " +
+      "Then put the reason in issue and leave the rest empty.\n" +
+      "- Otherwise wellPosed=true, issue=\"\", finalAnswer = the final result in one line (for a proof: the statement proved), and solution = a clear, " +
+      "complete worked solution or proof that teaches the key idea, written for a university student.\n" + MATH_STYLE,
+  });
 }
 
 // ---------- 3. Full solution (only used after the day is lost) ----------

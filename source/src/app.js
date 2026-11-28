@@ -1,5 +1,5 @@
 import renderMathInElement from "katex/contrib/auto-render";
-import { extractExercises, gradeAttempt, revealSolution, generateExercises, testKey } from "./ai.js";
+import { extractExercises, gradeAttempt, revealSolution, generateExercises, solveExercise, testKey } from "./ai.js";
 import * as gist from "./sync.js";
 
 // =============== storage ===============
@@ -120,7 +120,10 @@ function merge(a, b) {
     return [...m.values()];
   };
   const subjects = byId(a.subjects, b.subjects, (o, n) => ((n.updatedAt || 0) > (o.updatedAt || 0) ? n : o)).filter((s) => !del.has(s.id));
-  const bank = byId(a.bank, b.bank, (o, n) => (o.usedOn ? o : n.usedOn ? n : o)).filter((e) => !del.has(e.id) || e.usedOn);
+  const bank = byId(a.bank, b.bank, (o, n) => {
+    const base = o.usedOn ? o : n.usedOn ? n : o;
+    return { ...base, solution: base.solution || o.solution || n.solution, bad: base.bad || o.bad || n.bad };
+  }).filter((e) => !del.has(e.id) || e.usedOn);
   const days = {};
   for (const d of new Set([...Object.keys(a.days), ...Object.keys(b.days)])) days[d] = mergeDay(d, a.days[d], b.days[d]);
   const maxStr = (x, y) => (!x ? y : !y ? x : x > y ? x : y);
@@ -314,7 +317,7 @@ const exById = (id) => state.bank.find((e) => e.id === id);
 const subById = (id) => state.subjects.find((s) => s.id === id);
 const subExercises = (sid, level) => state.bank.filter((e) => e.subjectId === sid && (!level || e.level === level));
 const unusedOf = (sid, level) => {
-  const list = subExercises(sid, level).filter((e) => !e.usedOn);
+  const list = subExercises(sid, level).filter((e) => !e.usedOn && !e.bad);
   return [...list.filter((e) => e.source === "user"), ...list.filter((e) => e.source !== "user")];
 };
 
@@ -331,10 +334,15 @@ function ensureStock(sid, level, min = 1, count = 3) {
     starred: all.filter((e) => e.level === "starred" && e.source === "user"),
     reference: all.filter((e) => e.level === "ref"),
     used: all.filter((e) => e.usedOn || e.source === "ai"),
-  }).then((list) => {
-    for (const e of list) {
-      state.bank.push({ id: uid(), subjectId: sid, label: level === "extra" ? "Extra" : "AI ★", topic: e.topic, statement: e.statement, source: "ai", level, usedOn: null });
-    }
+  }).then(async (list) => {
+    // Solve every new exercise in a separate pass; keep only the ones with a checked solution.
+    const solved = await Promise.all(list.map((e) => solveExercise({ ...ai(), exercise: e }).catch(() => null)));
+    list.forEach((e, i) => {
+      const r = solved[i];
+      if (r?.wellPosed && r.solution) {
+        state.bank.push({ id: uid(), subjectId: sid, label: level === "extra" ? "Extra" : "AI ★", topic: e.topic, statement: e.statement, solution: r.solution, source: "ai", level, usedOn: null });
+      }
+    });
     save();
   }).finally(() => { generating[k] = null; });
   return generating[k];
@@ -372,27 +380,57 @@ function pickSubject() {
   return ws[ws.length - 1].s;
 }
 
+// Make sure an exercise has a checked solution. Returns false if it turned out flawed.
+const preparing = {};
+async function prepare(ex) {
+  if (ex.solution) return true;
+  if (ex.bad) return false;
+  preparing[ex.id] ??= solveExercise({ ...ai(), exercise: ex }).finally(() => delete preparing[ex.id]);
+  const r = await preparing[ex.id];
+  if (r.wellPosed && r.solution) ex.solution = r.solution;
+  else { ex.bad = true; ex.badReason = r.issue; }
+  save();
+  return !!ex.solution;
+}
+// Next exercise of this subject/level that has a solution (solving or generating as needed).
+async function nextReady(sid, level) {
+  for (let tries = 0; tries < 6; tries++) {
+    if (!unusedOf(sid, level).length) await ensureStock(sid, level, 1, level === "extra" ? 2 : 3);
+    const ex = unusedOf(sid, level)[0];
+    if (!ex) return null;
+    if (await prepare(ex)) return ex;
+  }
+  return null;
+}
+// Quietly solve the next waiting exercise of each subject, so mornings are fast.
+function prepareAhead() {
+  if (!device.apiKey) return;
+  for (const sub of state.subjects) {
+    const ex = unusedOf(sub.id, "starred")[0];
+    if (ex && !ex.solution) prepare(ex).catch(() => {});
+  }
+}
+
 async function ensureToday() {
   await syncSoft(); // another device may already have picked today's exercises
   const t = today();
   if (state.days[t]) return;
   const sub = pickSubject();
   if (!sub) throw new Error("Add a subject with some exercises first.");
-  if (!unusedOf(sub.id, "starred").length) await ensureStock(sub.id, "starred", 1, 3);
+  const ex = await nextReady(sub.id, "starred");
   if (state.days[t]) return; // (a sync may have arrived meanwhile)
-  const ex = unusedOf(sub.id, "starred")[0];
   if (!ex) throw new Error(`Couldn't find or create an exercise for ${sub.name}.`);
   ex.usedOn = t;
   state.days[t] = { subjectId: sub.id, status: "pending", star: { exId: ex.id, attempts: [], status: "pending", solution: "" }, extra: null };
   save();
   ensureStock(sub.id, "starred", 1, 3).catch(() => {});
+  setTimeout(prepareAhead, 5000);
 }
 async function ensureExtra() {
   const day = state.days[today()];
   if (!day || day.extra) return;
-  if (!unusedOf(day.subjectId, "extra").length) await ensureStock(day.subjectId, "extra", 1, 2);
+  const ex = await nextReady(day.subjectId, "extra");
   if (day.extra) return;
-  const ex = unusedOf(day.subjectId, "extra")[0];
   if (!ex) throw new Error("Couldn't create the extra-hard exercise.");
   ex.usedOn = today();
   day.extra = { exId: ex.id, attempts: [], status: "pending", solution: "" };
@@ -531,12 +569,14 @@ function slotHTML(kind) {
   } else if (rec.status === "solved") {
     const earned = kind === "extra"
       ? `<p class="freeze-note">${freezeLedger().earned.has(today()) ? "❄️ +1 freeze earned!" : `You already hold the maximum of ${MAX_FREEZES} freezes.`}</p>` : "";
-    bottom = `<div class="card">${earned}<h3>Solution</h3><div class="sol">${mathHTML(rec.solution)}</div></div>`;
+    const sol = rec.solution || ex.solution;
+    bottom = `<div class="card">${earned}<h3>Full solution</h3>${sol ? `<div class="sol">${mathHTML(sol)}</div>`
+      : `<button class="reveal">Load the full solution</button><p class="status muted small"></p>`}</div>`;
   } else {
     bottom = `<div class="card"><h3>Out of tries</h3>
-      <p class="muted">${kind === "star" ? "You can still learn from it:" : "No penalty, it was a bonus. A new one comes tomorrow."}</p>
-      ${rec.solution ? `<div class="sol">${mathHTML(rec.solution)}</div>`
-        : `<button class="reveal">Show the full solution</button><p class="status muted small"></p>`}</div>`;
+      <p class="muted">${kind === "star" ? "Here is the full solution, so you can learn from it:" : "No penalty, it was a bonus. Here is the full solution:"}</p>
+      ${(rec.solution || ex.solution) ? `<div class="sol">${mathHTML(rec.solution || ex.solution)}</div>`
+        : `<button class="reveal">Load the full solution</button><p class="status muted small"></p>`}</div>`;
   }
   return `<div id="slot-${kind}">
     <div class="card exercise ${kind === "extra" ? "hardcard" : ""}">
@@ -607,10 +647,11 @@ function wireSlot(kind) {
       cur.attempts.push({ answerText, photos: photos.length, correct: !!r.correct, feedback: r.feedback, at: Date.now() });
       if (r.correct) {
         cur.status = "solved";
-        cur.solution = r.solution;
+        cur.solution = ex.solution || "";
         if (kind === "star" && day && day.status !== "frozen") day.status = "solved";
       } else if (cur.attempts.filter((a) => !a.correct).length >= MAX_STRIKES) {
         cur.status = "failed";
+        cur.solution = ex.solution || "";
         if (kind === "star" && day) day.status = "failed";
       }
       localStorage.removeItem(DRAFT + kind);
@@ -828,7 +869,8 @@ function renderSettings() {
         <li><b>★ Starred</b> (from your lists, or written by Claude at that level): solve it within 3 tries to keep your streak. A 3rd strike or a day without solving it breaks the streak.</li>
         <li><b>🔥 Extra hard</b> (written by Claude, harder than starred): optional, 3 tries. Solve it to earn a ❄️ freeze (max ${MAX_FREEZES}). Failing it costs nothing.</li>
         <li><b>Freezes</b> are used automatically on a missed or failed day, so your streak survives (that day doesn't add to it).</li>
-        <li>Wrong answers get a hint, never the answer. The full solution appears once you solve it.</li>
+        <li>Every exercise is solved and checked by Claude before you see it; flawed ones are thrown away.</li>
+        <li>Wrong answers get a hint, never the answer. The full solution appears when you solve it or after your 3rd strike.</li>
       </ul>
     </div>
     <p class="muted small center">Math Streak</p>`;
@@ -917,4 +959,4 @@ document.addEventListener("visibilitychange", async () => {
 });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 render();
-syncSoft().then((changed) => { if (changed && !busy()) render(); });
+syncSoft().then((changed) => { if (changed && !busy()) render(); }).finally(() => setTimeout(prepareAhead, 3000));
